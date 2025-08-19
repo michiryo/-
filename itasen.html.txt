@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>画像認識カウンター</title>
+    <!-- Tailwind CSSを読み込み、デザインを整えます -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google FontsからInterフォントを読み込みます -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+    <style>
+        /* Noto Sans JPフォントを適用します */
+        body {
+            font-family: 'Noto Sans JP', 'Inter', sans-serif;
+        }
+        /* カメラ映像とキャンバスが重なるように設定します */
+        .camera-container {
+            position: relative;
+            width: 100%;
+            max-width: 640px;
+            margin: auto;
+        }
+        #video, #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: auto;
+            border-radius: 0.75rem; /* 角を丸くします */
+        }
+        #video {
+            position: relative;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 text-gray-800 flex flex-col items-center justify-center min-h-screen p-4">
+
+    <div class="w-full max-w-2xl mx-auto bg-white rounded-2xl shadow-lg p-6">
+        <header class="text-center mb-4">
+            <h1 class="text-2xl md:text-3xl font-bold text-gray-900">画像認識カウンター</h1>
+            <p class="text-gray-600 mt-1">カメラに写ったモノを数えます</p>
+        </header>
+
+        <!-- ローディング表示 -->
+        <div id="loading" class="text-center p-8">
+            <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto"></div>
+            <p class="mt-4 text-gray-600">カメラとAIモデルを準備中です...</p>
+        </div>
+
+        <!-- カメラと認識結果の表示エリア -->
+        <main id="main-content" class="hidden">
+            <div class="camera-container rounded-xl overflow-hidden border-2 border-gray-200">
+                <!-- playsinline属性はiPhoneでインライン再生するために必要です -->
+                <video id="video" autoplay playsinline muted></video>
+                <canvas id="canvas"></canvas>
+            </div>
+
+            <!-- 認識結果の表示エリア -->
+            <div id="result-container" class="mt-4 p-4 bg-gray-50 rounded-lg">
+                <h2 class="text-lg font-semibold text-center mb-2">認識結果</h2>
+                <div id="counts" class="text-center text-gray-700">
+                    <p>カメラをモノに向けてください...</p>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- TensorFlow.jsとCOCO-SSDモデルを読み込みます -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+    <script>
+        // DOM要素を取得
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const countsDisplay = document.getElementById('counts');
+        const loadingDiv = document.getElementById('loading');
+        const mainContent = document.getElementById('main-content');
+        const ctx = canvas.getContext('2d');
+
+        let model = null;
+
+        // メインの実行関数
+        async function run() {
+            try {
+                // 1. カメラをセットアップ
+                await setupCamera();
+                // 2. AIモデルをロード
+                model = await cocoSsd.load();
+                // ローディング表示を消してメインコンテンツを表示
+                loadingDiv.style.display = 'none';
+                mainContent.style.display = 'block';
+                // 3. リアルタイムで物体検出を開始
+                detectObjects();
+            } catch (error) {
+                console.error("初期化中にエラーが発生しました:", error);
+                // エラーメッセージをより具体的に表示するように修正
+                let errorMessage = '不明なエラーが発生しました。ページを再読み込みしてください。';
+                if (error.name === "NotAllowedError" || error.message.includes("Permission denied")) {
+                    errorMessage = `
+                        <p class="font-semibold">カメラへのアクセスが許可されませんでした。</p>
+                        <p class="text-sm mt-2 text-gray-600">
+                            ブラウザの設定でこのサイトに対するカメラのアクセス許可を確認してください。<br>
+                            もしこのページが別のサイト（例: Googleサイト）に埋め込まれている場合、セキュリティ上の理由でカメラが動作しないことがあります。<br>
+                            その場合は、このHTMLファイルを直接ブラウザで開くか、GitHub Pagesなどのサービスで公開してお試しください。
+                        </p>`;
+                } else if (error.name === "NotFoundError") {
+                     errorMessage = "利用可能なカメラが見つかりませんでした。";
+                }
+                loadingDiv.innerHTML = `<div class="text-red-500 p-4 bg-red-50 rounded-lg">${errorMessage}</div>`;
+            }
+        }
+
+        // カメラをセットアップする関数
+        async function setupCamera() {
+            // video要素のメタデータが読み込まれたら再生を開始するPromise
+            const videoPromise = new Promise((resolve) => {
+                video.onloadedmetadata = () => {
+                    resolve();
+                };
+            });
+
+            // ユーザーのカメラにアクセス
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { 
+                    facingMode: 'environment' // 背面カメラを優先
+                },
+                audio: false
+            });
+            video.srcObject = stream;
+            video.play();
+
+            // videoの再生が始まるまで待つ
+            await videoPromise;
+
+            // videoのサイズに合わせてcanvasのサイズを設定
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+        }
+
+        // リアルタイムで物体を検出する関数
+        function detectObjects() {
+            // モデルを使ってvideoから物体を予測
+            model.detect(video).then(predictions => {
+                // 予測結果を描画
+                drawPredictions(predictions);
+                // 次のフレームでもう一度この関数を呼び出す
+                requestAnimationFrame(detectObjects);
+            });
+        }
+
+        // 予測結果をキャンバスに描画し、カウントを表示する関数
+        function drawPredictions(predictions) {
+            // キャンバスをクリア
+            ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+            
+            // 検出されたオブジェクトがない場合はここで処理を終了
+            if (predictions.length === 0) {
+                countsDisplay.innerHTML = '<p>カメラをモノに向けてください...</p>';
+                return;
+            }
+
+            // オブジェクトの種類ごとに数を集計
+            const counts = {};
+            predictions.forEach(prediction => {
+                // カウントを更新
+                counts[prediction.class] = (counts[prediction.class] || 0) + 1;
+
+                // 検出したオブジェクトを四角で囲む
+                ctx.strokeStyle = '#00FFFF'; // 枠線の色 (シアン)
+                ctx.lineWidth = 2;
+                ctx.strokeRect(...prediction.bbox);
+
+                // ラベルの背景を描画
+                ctx.fillStyle = '#00FFFF';
+                const text = `${prediction.class} (${Math.round(prediction.score * 100)}%)`;
+                const textWidth = ctx.measureText(text).width;
+                ctx.fillRect(prediction.bbox[0], prediction.bbox[1] > 10 ? prediction.bbox[1] - 14 : prediction.bbox[1], textWidth + 4, 14);
+                
+                // ラベルのテキストを描画
+                ctx.fillStyle = '#000000'; // テキストの色 (黒)
+                ctx.font = '12px Noto Sans JP';
+                ctx.fillText(text, prediction.bbox[0] + 2, prediction.bbox[1] > 10 ? prediction.bbox[1] - 2 : prediction.bbox[1] + 10);
+            });
+
+            // 集計結果を表示
+            let countsHTML = '<ul class="space-y-1">';
+            let totalCount = 0;
+            for (const [object, count] of Object.entries(counts)) {
+                countsHTML += `<li class="flex justify-center items-center"><span class="font-semibold mr-2">${object}:</span><span>${count}個</span></li>`;
+                totalCount += count;
+            }
+            countsHTML += '</ul>';
+            countsHTML += `<hr class="my-2"><p class="font-bold text-center">合計: ${totalCount}個</p>`;
+            countsDisplay.innerHTML = countsHTML;
+        }
+
+        // ページが読み込まれたら実行
+        run();
+    </script>
+</body>
+</html>
